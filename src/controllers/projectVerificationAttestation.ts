@@ -15,13 +15,17 @@ import {
   updateProjectAttestationCounts,
 } from "./utils/modelHelper";
 import {
+  describeValidationIssues,
+  errorWithCause,
   getUnstorableReason,
   parseAttestationData,
 } from "./utils/projectVerificationHelper";
 
 export const handleProjectAttestation = async (
   ctx: DataHandlerContext<Store>,
-  log: Log
+  // The processor selects the log's `transactionHash` (see processor.ts), but
+  // the handlers are typed with the default fields, which leave it out.
+  log: Log & { transactionHash?: string }
 ): Promise<void> => {
   const attestedEvent = EASContract.events.Attested.decode(log);
 
@@ -35,28 +39,41 @@ export const handleProjectAttestation = async (
     schemaUid
   );
 
+  // An attestation is skipped only for what its own on-chain content is: that
+  // never changes, so processing it again could not end differently. Anything
+  // else (RPC, database) throws, so the batch is retried.
+  const skip = (reason: string) => {
+    // The hash on the log itself does not depend on the transaction having
+    // been attached to it.
+    const txHash = log.transactionHash ?? log.transaction?.hash ?? "unknown";
+    ctx.log.warn(
+      `Skipping project attestation ${uid} from ${issuer}: ${reason} (schema ${schemaUid}, block ${log.block.height}, tx ${txHash})`
+    );
+  };
+
   // Everything below up to getAttestor only reads: an attestation that is
   // skipped must leave the database untouched.
   if (!decodedData) {
-    ctx.log.warn(
-      `Skipping project attestation ${uid} from ${issuer}: data does not match the schema`
-    );
+    skip("data does not match the schema");
     return;
   }
 
-  const { success, data: projectVerificationAttestation } =
-    parseAttestationData(decodedData);
+  const parsed = parseAttestationData(decodedData);
 
-  if (!success) {
-    ctx.log.error(`Error parsing project verification attestation
-    uid: ${uid}
-    schemaUid: ${schemaUid}
-    issuer: ${issuer}
-    decodedData: ${JSON.stringify(decodedData)}
-    projectVerificationAttestation: ${projectVerificationAttestation} 
-    `);
-    throw new Error("Error parsing project verification attestation");
+  // getAttestationData only decodes with a schema whose fields pass this
+  // validation whatever the data is, so a failure here is not bad input: the
+  // schema check and the validation disagree. Skipping would pass over every
+  // attestation of the schema, so it is thrown.
+  //
+  // The decoded values are left out of the message: they are whatever the
+  // attester sent, and JSON.stringify throws on the BigInt of a uint field.
+  if (!parsed.success) {
+    throw errorWithCause(
+      `Project attestation ${uid} decodes with schema ${schemaUid} but is not a project verification (${describeValidationIssues(parsed.error)})`,
+      parsed.error
+    );
   }
+  const projectVerificationAttestation = parsed.data;
 
   let projectId = projectVerificationAttestation.projectId;
   let projectSource = projectVerificationAttestation.projectSource;
@@ -73,9 +90,7 @@ export const handleProjectAttestation = async (
     projectId,
   });
   if (unstorableReason) {
-    ctx.log.warn(
-      `Skipping project attestation ${uid} from ${issuer}: ${unstorableReason}`
-    );
+    skip(unstorableReason);
     return;
   }
 
@@ -88,8 +103,8 @@ export const handleProjectAttestation = async (
     referencedAuthorization &&
     !isAuthorizationOwner(referencedAuthorization, issuer)
   ) {
-    ctx.log.warn(
-      `Skipping project attestation ${uid} from ${issuer}: refUID ${refUID} is the authorization of ${referencedAuthorization.attestor.id}`
+    skip(
+      `refUID ${refUID} is the authorization of ${referencedAuthorization.attestor.id}`
     );
     return;
   }
