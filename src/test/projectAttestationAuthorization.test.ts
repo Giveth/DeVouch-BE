@@ -799,28 +799,32 @@ describe("project attestation authorization", () => {
       });
     });
 
-    // The SDK rebuilds the type of every field and gets some shapes with
-    // tuples wrong. Well-formed data of such a schema fails to decode, or
-    // decodes into other values, for what the schema is: were that taken for
-    // a malformed payload, every attestation of the schema would be skipped.
-    describe("a configured schema the SDK cannot decode", () => {
-      const announce = (data: string) =>
+    // A project verification is read from four fields. Whatever else the
+    // schema has is decoded as well, to tell malformed data from well-formed
+    // data, and then left alone. The EAS SDK's own decoding is not used: it
+    // rebuilds every field, gets some shapes with tuples wrong and so failed
+    // on well-formed data of these schemas.
+    describe("a schema with fields a project verification does not use", () => {
+      const announce = (data: string, attester = OUTSIDER) =>
         attestOnChain({
-          attester: OUTSIDER,
+          attester,
           schema: VERIFY_SCHEMA,
           refUID: ZERO_UID,
           data,
           recipient: ethers.ZeroAddress,
         });
 
-      const PROJECT = ["giveth", "1", true, "fine"];
+      const batch = (...logs: Log[]) =>
+        ({
+          ...ctx,
+          blocks: [{ logs }],
+        }) as unknown as DataHandlerContext<Store>;
 
       test.each([
         [
           "a fixed-size array of tuples",
           "(uint256 a)[2] extra",
           [[[1n], [2n]]],
-          "(uint256)[2]",
         ],
         [
           "a fixed-size array of tuples with dynamic members",
@@ -831,130 +835,147 @@ describe("project attestation authorization", () => {
               [2n, "y"],
             ],
           ],
-          "(uint256,string)[2]",
         ],
         [
           "a tuple with a fixed-size array",
           "(uint256[2] a) extra",
           [[[1n, 2n]]],
-          "(uint256[2])",
         ],
-        [
-          "a tuple with a dynamic array",
-          "(uint256[] a) extra",
-          [[[1n, 2n]]],
-          "(uint256[])",
-        ],
+        ["a tuple with a dynamic array", "(uint256[] a) extra", [[[1n, 2n]]]],
         [
           "a nested array of tuples",
           "(uint256 a)[][] extra",
           [[[[1n]], [[2n]]]],
-          "(uint256)[][]",
+        ],
+        [
+          "an array of tuples with arrays",
+          "(string[] a)[] extra",
+          [[[["x", "y"]], [[]]]],
+        ],
+        [
+          "an array of tuples in a tuple",
+          "((uint256 a)[] inner) extra",
+          [[[[1n], [2n]]]],
         ],
       ])(
-        "%s fails the batch instead of being skipped",
-        async (_name, extra, extraValues, type) => {
-          // Before and after the fields of the project verification: a type
-          // read with another size moves every field behind it.
-          for (const schema of [`${SCHEMA},${extra}`, `${extra},${SCHEMA}`]) {
+        "%s is ignored, before or after the project's fields",
+        async (_name, extra, extraValues) => {
+          const stored = [];
+          // A static field in front moves every field behind it.
+          for (const [projectId, schema] of [
+            ["1", `${SCHEMA},${extra}`],
+            ["2", `${extra},${SCHEMA}`],
+          ]) {
             registry.schema = schema;
-            const values = schema.startsWith(SCHEMA)
-              ? [...PROJECT, ...extraValues]
-              : [...extraValues, ...PROJECT];
-
-            for (const data of [encodeAs(schema, values), "0x", "0xdeadbeef"]) {
-              const { log } = announce(data);
-              const before = await snapshot();
-
-              const failure: Error = await processAttest(ctx, log).then(
-                () => new Error("not thrown"),
-                (error) => error
-              );
-
-              expect(failure.message).toContain(
-                "check PROJECT_VERIFY_ATTESTATION_SCHEMA"
-              );
-              expect(failure.message).toContain("the EAS SDK reads its field");
-              expect(failure.message).toContain(`instead of ${type}`);
-              expect(failure.message).toContain(JSON.stringify(schema));
-              expect(await snapshot()).toEqual(before);
-              expect(warnings).toEqual([]);
-            }
+            const project = ["giveth", projectId, true, `comment ${projectId}`];
+            const uid = await attest(
+              OUTSIDER,
+              ZERO_UID,
+              encodeAs(
+                schema,
+                schema.startsWith(SCHEMA)
+                  ? [...project, ...extraValues]
+                  : [...extraValues, ...project]
+              )
+            );
+            stored.push({
+              id: uid,
+              project_id: `giveth-${projectId}`,
+              vouch: true,
+              comment: `comment ${projectId}`,
+            });
           }
+
+          expect(warnings).toEqual([]);
+          const state = await snapshot();
+          expect(state.attestations).toHaveLength(2);
+          expect(state.attestations).toEqual(
+            expect.arrayContaining(stored.map(expect.objectContaining))
+          );
+
+          await attest(MEMBER_B, ZERO_UID, "0xdeadbeef");
+
+          expect(await snapshot()).toEqual(state);
+          expect(warnings).toHaveLength(1);
+          expect(warnings[0]).toContain("data does not match the schema");
         }
       );
 
-      // The SDK reads the types of this schema right and still cannot rebuild
-      // some of its values: an array of tuples inside a tuple, once it holds
-      // more tuples than a tuple has members. Whether it fails depends on the
-      // values, so no check of the schema alone (and no round trip of sample
-      // values) finds it. The data is well formed, so it is not skipped.
-      describe("only for some values", () => {
+      // The SDK read the types of this schema right and still threw on this
+      // data: it cannot rebuild an array of tuples inside a tuple once the
+      // array holds more tuples than a tuple has members.
+      describe("data the SDK could not rebuild", () => {
         const schema = `${SCHEMA},((uint256 a)[] inner) extra`;
+        const fixture = () =>
+          encodeAs(schema, ["giveth", "1", false, "fine", [[[1n], [2n]]]]);
 
         beforeEach(() => {
           registry.schema = schema;
         });
 
-        test("well-formed data the SDK cannot rebuild fails the batch", async () => {
-          const { uid, log } = announce(
-            encodeAs(schema, [...PROJECT, [[[1n], [2n]]]])
+        test("is stored, and the log after it is processed", async () => {
+          const first = announce(fixture());
+          const last = announce(
+            encodeAs(schema, ["giveth", "2", true, "", [[]]]),
+            MEMBER_B
           );
-          const before = await snapshot();
 
-          const failure: any = await processAttest(ctx, log).catch((e) => e);
+          await expect(
+            processBatch(batch(first.log, last.log))
+          ).resolves.toBeUndefined();
 
-          expect(failure.message).toContain(uid);
-          expect(failure.message).toContain(VERIFY_SCHEMA);
-          expect(failure.message).toContain("is well formed for schema");
-          expect(failure.message).toContain(
-            "check PROJECT_VERIFY_ATTESTATION_SCHEMA"
-          );
-          expect(failure.cause).toBeInstanceOf(Error);
-          expect(await snapshot()).toEqual(before);
           expect(warnings).toEqual([]);
-        });
-
-        test("data the SDK can rebuild is stored, and malformed data is skipped", async () => {
-          const uid = await attest(
-            OUTSIDER,
-            ZERO_UID,
-            encodeAs(schema, [...PROJECT, [[]]])
-          );
           const state = await snapshot();
-          expect(state.attestations).toMatchObject([
-            { id: uid, project_id: "giveth-1", comment: "fine" },
+          expect(state.attestations).toHaveLength(2);
+          expect(state.attestations).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                id: first.uid,
+                project_id: "giveth-1",
+                vouch: false,
+                comment: "fine",
+                attestor_id: OUTSIDER.toLowerCase(),
+              }),
+              expect.objectContaining({
+                id: last.uid,
+                project_id: "giveth-2",
+                vouch: true,
+                comment: "",
+                attestor_id: MEMBER_B.toLowerCase(),
+              }),
+            ])
+          );
+          expect(state.projects).toEqual([
+            {
+              id: "giveth-1",
+              total_vouches: 0,
+              total_flags: 1,
+              total_attests: 1,
+            },
+            {
+              id: "giveth-2",
+              total_vouches: 1,
+              total_flags: 0,
+              total_attests: 1,
+            },
           ]);
-          expect(warnings).toEqual([]);
-
-          for (const data of ["0x", "0xdeadbeef", invalidUtf8]) {
-            await attest(MEMBER_B, ZERO_UID, data);
-          }
-
-          expect(await snapshot()).toEqual(state);
-          expect(warnings).toHaveLength(3);
-          for (const warning of warnings) {
-            expect(warning).toContain("data does not match the schema");
-          }
         });
 
         test("an unavailable node and a failing database still fail the batch", async () => {
-          const data = encodeAs(schema, [...PROJECT, [[]]]);
-
           rpcFailure = new Error("rpc unavailable");
-          await expect(processAttest(ctx, announce(data).log)).rejects.toThrow(
-            "rpc unavailable"
-          );
+          await expect(
+            processBatch(batch(announce(fixture()).log))
+          ).rejects.toThrow("rpc unavailable");
           rpcFailure = undefined;
 
           registry.failure = new Error("schema rpc unavailable");
-          await expect(processAttest(ctx, announce(data).log)).rejects.toThrow(
-            "schema rpc unavailable"
-          );
+          await expect(
+            processBatch(batch(announce(fixture()).log))
+          ).rejects.toThrow("schema rpc unavailable");
           registry.failure = undefined;
 
           const failing = {
-            ...ctx,
+            ...batch(announce(fixture()).log),
             store: new Proxy(ctx.store, {
               get: (target, property) => {
                 const value = Reflect.get(target, property);
@@ -966,12 +987,139 @@ describe("project attestation authorization", () => {
               },
             }),
           } as unknown as DataHandlerContext<Store>;
-          await expect(
-            processAttest(failing, announce(data).log)
-          ).rejects.toThrow("database unavailable");
+          await expect(processBatch(failing)).rejects.toThrow(
+            "database unavailable"
+          );
 
           expect(warnings).toEqual([]);
         });
+      });
+
+      // ethers reports a string that is not UTF-8 only when the value is
+      // read. One inside a tuple or an array is not read by decoding the top
+      // level, so it has to be looked for: it is malformed data like any
+      // other, skipped and not a reason to fail the batch.
+      describe("a string that is not UTF-8 inside a field", () => {
+        const OK = ethers.hexlify(ethers.toUtf8Bytes("ok"));
+        const BAD = "0xff";
+
+        // The field as the schema has it, the same field with `bytes` for
+        // `string` to encode any bytes with, and its value given the bytes of
+        // one of its strings.
+        const NESTED: [
+          string,
+          string,
+          string,
+          (text: string) => unknown,
+          (text: string) => unknown,
+        ][] = [
+          [
+            "a tuple",
+            "(uint256 a,string b) meta",
+            "(uint256 a,bytes b) meta",
+            (text) => [1n, text],
+            (text) => [1n, text],
+          ],
+          [
+            "an array",
+            "string[] tags",
+            "bytes[] tags",
+            (text) => [OK, text],
+            (text) => ["ok", text],
+          ],
+          [
+            "a fixed-size array",
+            "string[2] pair",
+            "bytes[2] pair",
+            (text) => [text, OK],
+            (text) => [text, "ok"],
+          ],
+          [
+            "a nested array",
+            "string[][] grid",
+            "bytes[][] grid",
+            (text) => [[OK], [OK, text]],
+            (text) => [["ok"], ["ok", text]],
+          ],
+          [
+            "an array of tuples",
+            "(string s)[] list",
+            "(bytes s)[] list",
+            (text) => [[OK], [text]],
+            (text) => [["ok"], [text]],
+          ],
+          [
+            "a tuple in a tuple",
+            "((string s,uint256 n) inner,bool flag) meta",
+            "((bytes s,uint256 n) inner,bool flag) meta",
+            (text) => [[text, 1n], true],
+            (text) => [[text, 1n], true],
+          ],
+        ];
+
+        test.each(NESTED)(
+          "of %s is skipped without writing anything, and valid strings there are read",
+          async (_name, field, bytesField, withBytes, withText) => {
+            const schema = `${SCHEMA},${field}`;
+            registry.schema = schema;
+            const project = (id: string) => ["giveth", id, true, "fine"];
+
+            const valid = await attest(
+              OUTSIDER,
+              ZERO_UID,
+              encodeAs(schema, [...project("1"), withText("text")])
+            );
+            const state = await snapshot();
+            expect(state.attestations).toMatchObject([
+              { id: valid, project_id: "giveth-1", comment: "fine" },
+            ]);
+            expect(warnings).toEqual([]);
+
+            // The project's own fields are well formed: only the nested
+            // string is not.
+            const malformed = announce(
+              encodeAs(
+                `bytes projectSource,bytes projectId,bool vouch,bytes comment,${bytesField}`,
+                [
+                  ethers.toUtf8Bytes("giveth"),
+                  ethers.toUtf8Bytes("2"),
+                  true,
+                  ethers.toUtf8Bytes("fine"),
+                  withBytes(BAD),
+                ]
+              ),
+              MEMBER_B
+            );
+            const last = announce(
+              encodeAs(schema, [...project("3"), withText("more text")]),
+              MEMBER_B
+            );
+
+            await expect(
+              processAttest(ctx, malformed.log)
+            ).resolves.toBeUndefined();
+
+            expect(await snapshot()).toEqual(state);
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toContain(malformed.uid);
+            expect(warnings[0]).toContain("data does not match the schema");
+
+            // In a batch, the valid log after it is processed.
+            await expect(
+              processBatch(batch(malformed.log, last.log))
+            ).resolves.toBeUndefined();
+
+            expect(warnings).toHaveLength(2);
+            const after = await snapshot();
+            expect(after.attestations.map((a: any) => a.id).sort()).toEqual(
+              [valid, last.uid].sort()
+            );
+            expect(after.projects.map((p: any) => p.id)).toEqual([
+              "giveth-1",
+              "giveth-3",
+            ]);
+          }
+        );
       });
     });
 
@@ -996,7 +1144,7 @@ describe("project attestation authorization", () => {
           { project_id: "giveth-1", comment: "fine" },
         ],
         [
-          "tuples and arrays the SDK reads as they are defined",
+          "tuples and arrays",
           "(uint256 a,string b) meta,string projectSource,string projectId,bool vouch,string comment,(uint256 a)[] list,string[2] pair,uint256[2][] grid",
           [
             [1n, "x"],

@@ -1,7 +1,6 @@
 import { DataHandlerContext, Log } from "@subsquid/evm-processor";
 import { Store } from "@subsquid/typeorm-store";
 import { ProjectVerificationAttestation } from "./types";
-import { SchemaDecodedItem } from "@ethereum-attestation-service/eas-sdk";
 import { ZodError, ZodSafeParseResult } from "zod";
 import { Attestor, AttestorOrganisation, Organisation } from "../../model";
 
@@ -150,8 +149,13 @@ export const describeValidationIssues = (error: ZodError): string =>
     )
     .join("; ");
 
+// A decoded field of an attestation, as far as a project verification is read
+// from it: its name in the schema and its value. The EAS SDK's
+// SchemaDecodedItem has this shape, which is where the nesting comes from.
+export type DecodedField = { name: string; value: { value: unknown } };
+
 export const parseAttestationData = (
-  decodedData: SchemaDecodedItem[]
+  decodedData: DecodedField[]
 ): ZodSafeParseResult<ProjectVerificationAttestation> => {
   let vouch: boolean;
   let projectSource: string;
