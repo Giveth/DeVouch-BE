@@ -2,7 +2,11 @@ import {
   SchemaEncoder,
   SchemaDecodedItem,
 } from "@ethereum-attestation-service/eas-sdk";
-import { parseAttestationData } from "./projectVerificationHelper";
+import { AbiCoder, ZeroAddress, ZeroHash } from "ethers";
+import {
+  getSchemaIncompatibility,
+  parseAttestationData,
+} from "./projectVerificationHelper";
 
 // Guards the eas-sdk decode -> zod safeParse path, which is otherwise untested.
 // A shape change in SchemaEncoder.decodeData surfaces as attestations silently
@@ -62,5 +66,87 @@ describe("parseAttestationData", () => {
     const result = parseAttestationData(wrongType);
 
     expect(result.success).toBe(false);
+  });
+});
+
+describe("getSchemaIncompatibility", () => {
+  const COMPATIBLE = [
+    "string projectSource,string projectId,bool vouch,string comment",
+    "bool vouch,string projectSource,string projectId,string comment",
+    "string projectSource,string projectId,bool vouch",
+    "uint256 round,string projectSource,string projectId,bool vouch,string comment,string[] tags",
+    "string projectSource,bytes32 projectId,bool vouch,string comment",
+    "address projectSource,bytes projectId,bool vouch,bytes4 comment",
+  ];
+
+  // The schema and the field its incompatibility is about.
+  const INCOMPATIBLE: [string, string][] = [
+    ["", "vouch"],
+    ["string projectSource,string projectId,string comment", "vouch"],
+    ["string projectId,bool vouch,string comment", "projectSource"],
+    ["string projectSource,bool vouch,string comment", "projectId"],
+    [
+      "string projectSource,string projectId,uint8 vouch,string comment",
+      "vouch",
+    ],
+    ["string projectSource,string projectId,string vouch", "vouch"],
+    ["uint256 projectSource,string projectId,bool vouch", "projectSource"],
+    ["string projectSource,uint256 projectId,bool vouch", "projectId"],
+    ["string projectSource,string[] projectId,bool vouch", "projectId"],
+    ["string projectSource,bool projectId,bool vouch", "projectId"],
+    [
+      "string projectSource,string projectId,bool vouch,uint256 comment",
+      "comment",
+    ],
+    [
+      "string projectSource,string projectId,bool vouch,bool comment",
+      "comment",
+    ],
+    ["uint32 projectId,bool isVerified,string organisation", "vouch"],
+  ];
+
+  const fieldsOf = (schema: string) => new SchemaEncoder(schema).schema;
+
+  it.each(COMPATIBLE)("accepts %s", (schema) => {
+    expect(getSchemaIncompatibility(fieldsOf(schema))).toBeUndefined();
+  });
+
+  it.each(INCOMPATIBLE)(
+    "rejects %p because of its %s field",
+    (schema, field) => {
+      expect(getSchemaIncompatibility(fieldsOf(schema))).toContain(field);
+    }
+  );
+
+  // The schema check stands in for the validation of every attestation of the
+  // schema, so the two have to give the same answer. Decoded here from real
+  // encoded data, of whatever type each field is.
+  describe("agrees with the validation of decoded attestations", () => {
+    const sample = (type: string): unknown => {
+      if (type.endsWith("[]")) return [];
+      if (type === "bool") return true;
+      if (type === "string") return "text";
+      if (type === "address") return ZeroAddress;
+      if (type === "bytes") return "0x";
+      if (type === "bytes32") return ZeroHash;
+      if (type === "bytes4") return "0x00000000";
+      // Any integer type: small enough for the narrowest one.
+      return 7n;
+    };
+
+    it.each([...COMPATIBLE, ...INCOMPATIBLE.map(([schema]) => schema)])(
+      "for %p",
+      (schema) => {
+        const encoder = new SchemaEncoder(schema);
+        const types = encoder.schema.map((field) => field.type);
+        const decoded = encoder.decodeData(
+          AbiCoder.defaultAbiCoder().encode(types, types.map(sample))
+        );
+
+        expect(parseAttestationData(decoded).success).toBe(
+          getSchemaIncompatibility(encoder.schema) === undefined
+        );
+      }
+    );
   });
 });
